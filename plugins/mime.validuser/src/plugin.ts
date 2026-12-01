@@ -159,23 +159,57 @@ OpenInApp.defaults = { enabled: true };
 
 export function ValidUser(r) {
     const { h, React } = r, { Page, Text, Button, Input, Toggle } = ui(r);
-    const pending = new Map();
+    const pending = new Map(), retryUntil = new Map(), timers = new Map();
+    let getUser;
+    let readingUser = false;
     let next = 0;
+    let queue = Promise.resolve();
+    r.own(() => {
+        for (const [timer, reject] of timers) {
+            clearTimeout(timer);
+            reject(new Error('Plugin stopped'));
+        }
+        timers.clear();
+        pending.clear();
+        retryUntil.clear();
+    });
     async function resolve(id) {
         if (!/^\d{16,22}$/.test(id)) throw new Error('Enter a numeric Discord user ID');
-        const cached = r.byStore('UserStore')?.getUser?.(id);
-        if (cached?.username && cached.username !== 'Unknown User' && cached.username !== 'unknownuser') return cached;
+        if (!r.active) throw new Error('Plugin stopped');
         if (pending.has(id)) return pending.get(id);
-        const wait = Math.max(0, next - Date.now());
-        next = Date.now() + 1200;
-        const task = (wait ? r.wait(wait) : Promise.resolve()).then(() => r.discord(`/users/${id}`)).then(result => {
+        let cached;
+        // An existing Snow patch wrapper can also acquire our hook.
+        readingUser = true;
+        try { cached = getUser?.(id); } finally { readingUser = false; }
+        if (!unknown(cached)) return cached;
+        if (Date.now() < (retryUntil.get(id) || 0)) throw new Error('User lookup is cooling down. Try again later.');
+        retryUntil.delete(id);
+        const task = queue.then(async () => {
+            if (!r.active) throw new Error('Plugin stopped');
+            const wait = next - Date.now();
+            if (wait > 0) await new Promise((done, reject) => {
+                const timer = setTimeout(() => { timers.delete(timer); done(); }, wait);
+                timers.set(timer, reject);
+            });
+            if (!r.active) throw new Error('Plugin stopped');
+            next = Date.now() + 1200;
+            return r.discord(`/users/${id}`);
+        }).then(result => {
+            if (!r.active) throw new Error('Plugin stopped');
             const user = result.json();
-            if (!user?.id || !user?.username) throw new Error('User could not be resolved');
+            if (user?.id !== id || unknown(user)) throw new Error('User could not be resolved');
             r.common.FluxDispatcher?.dispatch?.({ type: 'USER_UPDATE', user });
             r.common.FluxDispatcher?.dispatch?.({ type: 'LOAD_USER_SUCCESS', user });
             return user;
+        }).catch(error => {
+            if (r.active) {
+                retryUntil.set(id, Date.now() + Math.max(60000, (error.retryAfter || 0) * 1000));
+                if (error.status === 429) next = Math.max(next, Date.now() + Math.max(1200, (error.retryAfter || 0) * 1000));
+            }
+            throw error;
         }).finally(() => pending.delete(id));
         pending.set(id, task);
+        queue = task.catch(() => {});
         return task;
     }
     function idsFrom(value) {
@@ -188,7 +222,7 @@ export function ValidUser(r) {
         const ids = idsFrom(message?.content);
         for (const mention of message?.mentions || []) if (mention?.id) ids.push(mention.id);
         for (const id of ids) {
-            const user = r.byStore('UserStore')?.getUser?.(id);
+            const user = getUser?.(id);
             if (unknown(user)) resolve(id).catch(() => {});
         }
     }
@@ -202,20 +236,22 @@ export function ValidUser(r) {
     }
     return {
         start() {
+            const store = r.byStore('UserStore') || r.find('getUser', 'getCurrentUser');
+            getUser = store?.getUser?.bind(store);
             r.subscribe('MESSAGE_CREATE', event => { if (r.store.autoResolve) harvest(event?.message || event); });
             r.subscribe('MESSAGE_UPDATE', event => { if (r.store.autoResolve) harvest(event?.message || event); });
             r.subscribe('LOAD_MESSAGES_SUCCESS', event => {
                 if (!r.store.autoResolve) return;
                 for (const message of event?.messages || []) harvest(message);
             });
-            const store = r.byStore('UserStore') || r.find('getUser', 'getCurrentUser');
             r.patch('after', store, 'getUser', (args, user) => {
                 const id = String(args?.[0] || '');
-                if (r.store.autoResolve && /^\d{16,22}$/.test(id) && unknown(user)) resolve(id).catch(() => {});
+                if (!readingUser && r.store.autoResolve && /^\d{16,22}$/.test(id) && unknown(user)) resolve(id).catch(() => {});
             });
             r.hook(['Mention', 'UserMention', 'UnknownUser', 'MentionedUser'], element => {
+                if (!r.store.autoResolve) return;
                 const id = element.props?.userId || element.props?.id || element.props?.user?.id;
-                const user = id && r.byStore('UserStore')?.getUser?.(id);
+                const user = id && getUser?.(id);
                 if (id && unknown(user)) resolve(id).catch(() => {});
             });
             r.command({ name: 'resolveuser', description: 'Resolve a Discord user ID', options: [{ name: 'id', description: 'User ID', type: 3, required: true }], async execute(options) {

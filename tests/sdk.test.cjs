@@ -9,7 +9,7 @@ const React = require('react');
 const root = path.resolve(__dirname, '..');
 const snapshot = JSON.parse(fs.readFileSync(path.join(root, 'types/snow/snapshot.json'), 'utf8'));
 
-function load(id, { modules = [], saved = {} } = {}) {
+function load(id, { modules = [], saved = {}, globals = {} } = {}) {
     const dir = path.join(root, 'dist', id);
     assert(fs.existsSync(dir), `dist/${id} is missing; run bun run build`);
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
@@ -71,7 +71,7 @@ function load(id, { modules = [], saved = {} } = {}) {
             return { useStore, settings: new Proxy({}, { get: (_, key) => state[key], set: (_, key, value) => { state[key] = value; return true; } }) };
         } },
     };
-    const factory = vm.runInNewContext(bytes.toString(), { console, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, fetch: (...args) => globalThis.fetch(...args), Promise });
+    const factory = vm.runInNewContext(bytes.toString(), { console, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, fetch: (...args) => globalThis.fetch(...args), Promise, ...globals });
     return { manifest, bytes, factory, host, hooks, events, patches, rows, sections, state: () => state,
         create: () => factory.create(host),
         async stop(definition) { control.abort(); await definition.stop?.(); while (cleanups.length) cleanups.pop()(); } };
@@ -145,6 +145,205 @@ test('Nighty Tab registers its settings entry with Snow and hooks the profile ba
     assert.equal(plugin.sections.get('NIGHTY_SECTION').rows.join(), 'NIGHTY');
     assert(plugin.hooks.has('YouScreenNavIconMeasurer'));
     await plugin.stop(definition);
+});
+
+test('ValidUser does not recursively read UserStore when a user is unknown', async () => {
+    let reads = 0;
+    const users = {
+        storeName: 'UserStore',
+        getUser() {
+            assert(++reads <= 10, 'recursive user lookup');
+        },
+    };
+    const plugin = load('mime.validuser', { modules: [users] });
+    const definition = plugin.create();
+    await definition.start();
+    try {
+        assert.equal(users.getUser('123456789012345678'), undefined);
+        assert.equal(reads, 2, 'the resolver reads the original getter only once');
+    } finally { await plugin.stop(definition); }
+});
+
+async function validUserFixture(t, { saved = {}, sharedPatch = false, lookup = async id => ({ id, username: 'resolved-' + id }) } = {}) {
+    let now = 0, timerId = 0, reads = 0;
+    let afterRead;
+    const timers = new Map(), cache = new Map(), calls = [], dispatched = [], commands = new Map();
+    const flush = () => new Promise(setImmediate);
+    const users = {
+        storeName: 'UserStore',
+        getUser(id) {
+            reads++;
+            assert(!sharedPatch || reads <= 10, 'recursive user lookup');
+            assert.equal(this, users);
+            const user = cache.get(id);
+            afterRead?.([id], user);
+            return user;
+        },
+    };
+    const original = users.getUser;
+    const http = {
+        async get({ url }) {
+            calls.push({ url, at: now });
+            return { status: 200, body: await lookup(url.split('/').pop()) };
+        },
+        post() {}, put() {}, del() {},
+    };
+    const plugin = load('mime.validuser', { modules: [users, http], saved, globals: {
+        Date: class extends Date { static now() { return now; } },
+        setTimeout(callback, delay) { const id = ++timerId; timers.set(id, { callback, at: now + delay }); return id; },
+        clearTimeout(id) { timers.delete(id); },
+    } });
+    // Snow adds hooks to the same wrapper when another plugin already patches a method.
+    if (sharedPatch) {
+        const after = plugin.host['@snow/api/patcher'].after;
+        plugin.host['@snow/api/patcher'].after = (key, parent, callback) => {
+            if (parent !== users || key !== 'getUser') return after(key, parent, callback);
+            afterRead = callback;
+            return plugin.host['@snow/plugin'].onDispose(() => { afterRead = undefined; });
+        };
+    }
+    plugin.host['@snow/discord/common'].FluxDispatcher = { dispatch(event) {
+        dispatched.push(event);
+        cache.set(event.user.id, event.user);
+        users.getUser(event.user.id);
+    } };
+    plugin.host['@snow/api/commands'].registerCommand = command => { commands.set(command.name, command); return () => commands.delete(command.name); };
+    const definition = plugin.create();
+    await definition.start();
+    const stop = async () => {
+        await plugin.stop(definition);
+        await flush();
+        assert.equal(timers.size, 0, 'queued lookups leave no timers after disable');
+        assert.equal(users.getUser, original);
+    };
+    t.after(stop);
+    return {
+        plugin, users, cache, calls, dispatched, commands, flush, stop, reads: () => reads,
+        mention(id) { plugin.hooks.get('Mention')(null, { props: { userId: id } }); },
+        async advance(ms) {
+            now += ms;
+            for (const [id, timer] of timers) if (timer.at <= now) { timers.delete(id); timer.callback(); }
+            await flush();
+        },
+    };
+}
+
+test('ValidUser stays non-recursive when another plugin already patches the user getter', async t => {
+    const f = await validUserFixture(t, { sharedPatch: true });
+    f.users.getUser('123456789012345678');
+    await f.flush();
+    assert(f.reads() <= 4, 'a shared patch chain must not re-enter the resolver');
+    assert.equal(f.calls.length, 1);
+});
+
+test('ValidUser deduplicates lookups across store, message and render hooks and caches the result', async t => {
+    let complete;
+    const f = await validUserFixture(t, { lookup: () => new Promise(resolve => { complete = resolve; }) });
+    const id = '123456789012345678';
+    for (let i = 0; i < 100; i++) {
+        assert.equal(f.users.getUser(id), undefined);
+        f.mention(id);
+        f.plugin.events.get('MESSAGE_CREATE')({ message: { content: `<@${id}> <@!${id}>`, mentions: [{ id }] } });
+    }
+    await f.flush();
+    assert.equal(f.calls.length, 1);
+    const user = { id, username: 'real-name' };
+    complete(user);
+    await f.flush();
+    assert.equal(f.users.getUser(id), user);
+    f.mention(id);
+    await f.flush();
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.dispatched.map(event => event.type), ['USER_UPDATE', 'LOAD_USER_SUCCESS']);
+});
+
+test('ValidUser spaces bursts of unknown mentions instead of starting requests together', async t => {
+    const f = await validUserFixture(t);
+    const ids = ['123456789012345678', '123456789012345679', '123456789012345680'];
+    f.plugin.events.get('LOAD_MESSAGES_SUCCESS')({ messages: ids.map(id => ({ content: `<@${id}>` })) });
+    await f.flush();
+    assert.deepEqual(f.calls.map(call => call.at), [0]);
+    await f.advance(1199);
+    assert.equal(f.calls.length, 1);
+    await f.advance(1);
+    assert.deepEqual(f.calls.map(call => call.at), [0, 1200]);
+    await f.advance(1200);
+    assert.deepEqual(f.calls.map(call => call.at), [0, 1200, 2400]);
+    assert.deepEqual(f.calls.map(call => call.url), ids.map(id => `/users/${id}`));
+});
+
+test('ValidUser backs off failed lookups instead of retrying on every render', async t => {
+    let attempts = 0;
+    const f = await validUserFixture(t, { lookup: async id => {
+        if (++attempts === 1) throw Object.assign(new Error('Unknown user'), { status: 404 });
+        return { id, username: 'found' };
+    } });
+    const id = '123456789012345678';
+    f.users.getUser(id);
+    await f.flush();
+    for (let i = 0; i < 100; i++) { f.users.getUser(id); f.mention(id); }
+    await f.advance(59999);
+    assert.equal(f.calls.length, 1);
+    await f.advance(1);
+    f.users.getUser(id);
+    await f.flush();
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.users.getUser(id).username, 'found');
+});
+
+test('ValidUser honors Discord rate limits for already queued lookups', async t => {
+    let attempts = 0;
+    const f = await validUserFixture(t, { lookup: async id => {
+        if (++attempts === 1) throw Object.assign(new Error('Rate limited'), { status: 429, body: { retry_after: 5 } });
+        return { id, username: 'found' };
+    } });
+    f.users.getUser('123456789012345678');
+    f.users.getUser('123456789012345679');
+    await f.flush();
+    await f.advance(4999);
+    assert.equal(f.calls.length, 1);
+    await f.advance(1);
+    assert.deepEqual(f.calls.map(call => call.at), [0, 5000]);
+});
+
+test('ValidUser respects disabled automatic resolution but keeps the manual command', async t => {
+    const f = await validUserFixture(t, { saved: { autoResolve: false } });
+    const id = '123456789012345678';
+    f.users.getUser(id);
+    f.mention(id);
+    for (const type of ['MESSAGE_CREATE', 'MESSAGE_UPDATE']) f.plugin.events.get(type)({ message: { content: `<@${id}>` } });
+    f.plugin.events.get('LOAD_MESSAGES_SUCCESS')({ messages: [{ content: `<@${id}>` }] });
+    await f.flush();
+    assert.equal(f.calls.length, 0);
+    await f.commands.get('resolveuser').execute([{ name: 'id', value: id }]);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.users.getUser(id).username, 'resolved-' + id);
+    await f.commands.get('resolveuser').execute([{ name: 'id', value: 'invalid' }]);
+    assert.equal(f.calls.length, 1);
+});
+
+test('ValidUser cancels queued lookups when disabled', async t => {
+    const f = await validUserFixture(t);
+    f.users.getUser('123456789012345678');
+    f.users.getUser('123456789012345679');
+    await f.flush();
+    assert.equal(f.calls.length, 1);
+    await f.stop();
+    await f.advance(60000);
+    assert.equal(f.calls.length, 1);
+});
+
+test('ValidUser ignores in-flight responses after disable', async t => {
+    let complete;
+    const f = await validUserFixture(t, { lookup: () => new Promise(resolve => { complete = resolve; }) });
+    const id = '123456789012345678';
+    f.users.getUser(id);
+    await f.flush();
+    await f.stop();
+    complete({ id, username: 'too-late' });
+    await f.flush();
+    assert.equal(f.dispatched.length, 0);
+    assert.equal(f.cache.size, 0);
 });
 
 test('Larp saves its own render overrides and leaves native records and other accounts alone', async () => {
